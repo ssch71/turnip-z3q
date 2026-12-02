@@ -51,7 +51,7 @@ jobs:
           [binaries]
           ar = '$TC/llvm-ar'
           c = ['ccache', '$TC/aarch64-linux-android$API-clang']
-          cpp = ['ccache', '$TC/aarch64-linux-android$API-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-static-libstdc++']
+          cpp = ['ccache', '$TC/aarch64-linux-android$API-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables']
           c_ld = 'lld'
           cpp_ld = 'lld'
           strip = '$TC/llvm-strip'
@@ -62,6 +62,9 @@ jobs:
           cpu_family = 'aarch64'
           cpu = 'armv8'
           endian = 'little'
+
+          [built-in options]
+          cpp_link_args = ['-static-libstdc++']
           EOF
           cat android-aarch64.txt
 
