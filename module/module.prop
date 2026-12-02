@@ -1,0 +1,6 @@
+id=turnip_z3q
+name=Turnip Vulkan (Adreno 650)
+version=@VER@
+versionCode=1
+author=ssch71
+description=Mesa Turnip로 시스템 Vulkan 드라이버(vulkan.adreno.so) 교체 — Galaxy S20 Ultra (SM8250)

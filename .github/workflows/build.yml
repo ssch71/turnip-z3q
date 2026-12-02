@@ -1,0 +1,125 @@
+name: Build Turnip (Adreno 650 / z3q)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: "Mesa 브랜치/태그/커밋 (main, mesa-26.3.0 등)"
+        default: "main"
+        required: true
+      sdk:
+        description: "platform-sdk-version (minApi)"
+        default: "33"
+        required: true
+
+env:
+  MESA_REPO: https://gitlab.freedesktop.org/mesa/mesa.git
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Host deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config bison flex glslang-tools patchelf zip ccache
+          pip install --break-system-packages -U meson mako pyyaml packaging
+
+      - name: Clone Mesa
+        run: |
+          git clone --depth=1 -b "${{ inputs.mesa_ref }}" "$MESA_REPO" mesa \
+            || { git clone "$MESA_REPO" mesa && git -C mesa checkout "${{ inputs.mesa_ref }}"; }
+          echo "MESA_SHA=$(git -C mesa rev-parse --short HEAD)" >> $GITHUB_ENV
+          echo "MESA_VER=$(cat mesa/VERSION)" >> $GITHUB_ENV
+
+      - name: Apply local patches
+        run: |
+          shopt -s nullglob
+          for p in patches/*.patch; do
+            echo "applying $p"; git -C mesa apply --3way "$GITHUB_WORKSPACE/$p"
+          done
+
+      - name: Meson cross file (NDK)
+        run: |
+          NDK="$ANDROID_NDK_LATEST_HOME"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API="${{ inputs.sdk }}"
+          mkdir -p "$PWD/ndk-pc"
+          cat > android-aarch64.txt <<EOF
+          [binaries]
+          ar = '$TC/llvm-ar'
+          c = ['ccache', '$TC/aarch64-linux-android$API-clang']
+          cpp = ['ccache', '$TC/aarch64-linux-android$API-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-static-libstdc++']
+          c_ld = 'lld'
+          cpp_ld = 'lld'
+          strip = '$TC/llvm-strip'
+          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$PWD/ndk-pc', '/usr/bin/pkg-config']
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOF
+          cat android-aarch64.txt
+
+      - name: Configure
+        working-directory: mesa
+        run: |
+          meson setup build --cross-file ../android-aarch64.txt \
+            -Dbuildtype=release \
+            -Db_lto=true \
+            -Dstrip=true \
+            -Dplatforms=android \
+            -Dplatform-sdk-version=${{ inputs.sdk }} \
+            -Dandroid-stub=true \
+            -Dandroid-libbacktrace=disabled \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl \
+            -Dvulkan-beta=true \
+            -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dopengl=false \
+            -Dllvm=disabled -Dshared-llvm=disabled -Dzstd=disabled
+
+      - name: Build
+        working-directory: mesa
+        run: ninja -C build src/freedreno/vulkan/libvulkan_freedreno.so
+
+      - name: Package (adrenotools zip + Magisk module)
+        run: |
+          SO=mesa/build/src/freedreno/vulkan/libvulkan_freedreno.so
+          TAG="turnip-${MESA_VER}-${MESA_SHA}"
+          mkdir -p out
+
+          # 1) adrenotools 형식 (Eden/Yuzu 계열, Winlator 등 에뮬레이터용)
+          mkdir -p at && cp "$SO" at/libvulkan_freedreno.so
+          cat > at/meta.json <<EOF
+          {
+            "schemaVersion": 1,
+            "name": "Turnip ${MESA_VER} (${MESA_SHA}) z3q",
+            "description": "Mesa Turnip for Adreno 650 — built by ssch71",
+            "author": "ssch71",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "${MESA_VER}-${MESA_SHA}",
+            "minApi": ${{ inputs.sdk }},
+            "libraryName": "libvulkan_freedreno.so"
+          }
+          EOF
+          (cd at && zip -9 "../out/${TAG}-adrenotools.zip" *)
+
+          # 2) Magisk/KSU 모듈 (시스템 전체 Vulkan 교체)
+          cp -r module mm
+          mkdir -p mm/system/vendor/lib64/hw
+          cp "$SO" mm/system/vendor/lib64/hw/vulkan.adreno.so
+          patchelf --set-soname vulkan.adreno.so mm/system/vendor/lib64/hw/vulkan.adreno.so
+          sed -i "s/@VER@/${MESA_VER}-${MESA_SHA}/" mm/module.prop
+          (cd mm && zip -r9 "../out/${TAG}-magisk.zip" .)
+          echo "TAG=$TAG" >> $GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.TAG }}
+          path: out/*.zip
