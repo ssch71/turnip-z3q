@@ -121,6 +121,21 @@ jobs:
           (cd mm && zip -r9 "../out/${TAG}-magisk.zip" .)
           echo "TAG=$TAG" >> $GITHUB_ENV
 
+      - name: Debug shim module (logs vkCreateDevice to logcat VKSHIM)
+        run: |
+          TC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SO=mesa/build/src/freedreno/vulkan/libvulkan_freedreno.so
+          "$TC/aarch64-linux-android${{ inputs.sdk }}-clang" -O2 -shared -fPIC -Wall \
+            -o vkshim.so tools/shim/vkshim.c -ldl -llog
+          rm -rf dm && cp -r module dm
+          mkdir -p dm/system/vendor/lib64/hw
+          cp vkshim.so dm/system/vendor/lib64/hw/vulkan.adreno.so
+          patchelf --set-soname vulkan.adreno.so dm/system/vendor/lib64/hw/vulkan.adreno.so
+          cp "$SO" dm/system/vendor/lib64/hw/vulkan.turnip.so
+          patchelf --set-soname vulkan.turnip.so dm/system/vendor/lib64/hw/vulkan.turnip.so
+          sed -i "s/@VER@/${MESA_VER}-${MESA_SHA}-shim/" dm/module.prop
+          (cd dm && zip -r9 "../out/${TAG}-debugshim-magisk.zip" .)
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.TAG }}
