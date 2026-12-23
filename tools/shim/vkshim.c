@@ -37,6 +37,16 @@ static struct hw_module_t *real_hmi;
 static hwvulkan_device_t *real_dev;
 static hwvulkan_device_t shim_dev;
 static PFN_vkCreateDevice real_create_device;
+static void *real_so;
+static PFN_vkGetInstanceProcAddr real_gipa;
+
+static int load_real(void)
+{
+    if (real_so) return 0;
+    real_so = dlopen(REAL_DRIVER, RTLD_NOW | RTLD_LOCAL);
+    if (!real_so) { LOG("dlopen(%s) failed: %s", REAL_DRIVER, dlerror()); return -1; }
+    return 0;
+}
 
 static void dump_chain(const char *what, const void *pnext)
 {
@@ -77,7 +87,7 @@ shim_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci,
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 shim_GetInstanceProcAddr(VkInstance inst, const char *name)
 {
-    PFN_vkVoidFunction f = real_dev->GetInstanceProcAddr(inst, name);
+    PFN_vkVoidFunction f = real_gipa(inst, name);
     LOG("GIPA(%p, %s) -> %p", (void *)inst, name ? name : "(null)", (void *)f);
     if (name && !strcmp(name, "vkCreateDevice") && f) {
         real_create_device = (PFN_vkCreateDevice)f;
@@ -97,15 +107,15 @@ static int shim_close(struct hw_device_t *d)
 static int shim_open(const struct hw_module_t *mod, const char *id, struct hw_device_t **out)
 {
     if (!real_hmi) {
-        void *h = dlopen(REAL_DRIVER, RTLD_NOW | RTLD_LOCAL);
-        if (!h) { LOG("dlopen(%s) failed: %s", REAL_DRIVER, dlerror()); return -1; }
-        real_hmi = dlsym(h, "HMI");
+        if (load_real()) return -1;
+        real_hmi = dlsym(real_so, "HMI");
         if (!real_hmi) { LOG("dlsym(HMI) failed"); return -1; }
     }
     struct hw_device_t *d = NULL;
     int ret = real_hmi->methods->open(real_hmi, id, &d);
     if (ret || !d) { LOG("real open failed: %d", ret); return ret ? ret : -1; }
     real_dev = (hwvulkan_device_t *)d;
+    real_gipa = real_dev->GetInstanceProcAddr;
     shim_dev = *real_dev;
     shim_dev.common.module = (struct hw_module_t *)mod;
     shim_dev.common.close = shim_close;
@@ -113,6 +123,43 @@ static int shim_open(const struct hw_module_t *mod, const char *id, struct hw_de
     *out = &shim_dev.common;
     LOG("shim loaded, forwarding to %s", REAL_DRIVER);
     return 0;
+}
+
+__attribute__((visibility("default"))) VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vk_icdGetInstanceProcAddr(VkInstance inst, const char *name)
+{
+    LOG("ICD vk_icdGetInstanceProcAddr(%s)", name ? name : "(null)");
+    if (load_real()) return NULL;
+    if (!real_gipa) real_gipa = (PFN_vkGetInstanceProcAddr)dlsym(real_so, "vk_icdGetInstanceProcAddr");
+    if (!real_gipa) real_gipa = (PFN_vkGetInstanceProcAddr)dlsym(real_so, "vkGetInstanceProcAddr");
+    return real_gipa ? shim_GetInstanceProcAddr(inst, name) : NULL;
+}
+
+__attribute__((visibility("default"))) VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vkGetInstanceProcAddr(VkInstance inst, const char *name)
+{
+    LOG("ICD vkGetInstanceProcAddr(%s)", name ? name : "(null)");
+    return vk_icdGetInstanceProcAddr(inst, name);
+}
+
+__attribute__((visibility("default"))) VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vk_icdGetPhysicalDeviceProcAddr(VkInstance inst, const char *name)
+{
+    LOG("ICD vk_icdGetPhysicalDeviceProcAddr(%s)", name ? name : "(null)");
+    if (load_real()) return NULL;
+    PFN_vkGetInstanceProcAddr f = (PFN_vkGetInstanceProcAddr)dlsym(real_so, "vk_icdGetPhysicalDeviceProcAddr");
+    if (name && !strcmp(name, "vkCreateDevice")) return shim_GetInstanceProcAddr(inst, name);
+    return f ? f(inst, name) : NULL;
+}
+
+__attribute__((visibility("default"))) VKAPI_ATTR VkResult VKAPI_CALL
+vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *ver)
+{
+    LOG("ICD negotiate(%u)", ver ? *ver : 0);
+    if (load_real()) return VK_ERROR_INCOMPATIBLE_DRIVER;
+    VkResult (*f)(uint32_t *) =
+        (VkResult (*)(uint32_t *))dlsym(real_so, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    return f ? f(ver) : VK_ERROR_INCOMPATIBLE_DRIVER;
 }
 
 static struct hw_module_methods_t shim_methods = { .open = shim_open };
