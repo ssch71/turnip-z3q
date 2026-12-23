@@ -78,6 +78,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 shim_GetInstanceProcAddr(VkInstance inst, const char *name)
 {
     PFN_vkVoidFunction f = real_dev->GetInstanceProcAddr(inst, name);
+    LOG("GIPA(%p, %s) -> %p", (void *)inst, name ? name : "(null)", (void *)f);
     if (name && !strcmp(name, "vkCreateDevice") && f) {
         real_create_device = (PFN_vkCreateDevice)f;
         return (PFN_vkVoidFunction)shim_CreateDevice;
