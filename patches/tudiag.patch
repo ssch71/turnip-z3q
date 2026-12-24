@@ -1,0 +1,241 @@
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+index 2b5eafe..9217f04 100644
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -42,6 +42,7 @@ libtu_files = files(
+   'tu_cs_breadcrumbs.cc',
+   'tu_cs.cc',
+   'tu_device.cc',
++  'tu_diag.cc',
+   'tu_descriptor_set.cc',
+   'tu_dynamic_rendering.cc',
+   'tu_event.cc',
+diff --git a/src/freedreno/vulkan/tu_buffer.cc b/src/freedreno/vulkan/tu_buffer.cc
+index 1ff45db..7edada4 100644
+--- a/src/freedreno/vulkan/tu_buffer.cc
++++ b/src/freedreno/vulkan/tu_buffer.cc
+@@ -13,6 +13,7 @@
+ #include "vk_debug_utils.h"
+ 
+ #include "tu_device.h"
++#include "tu_diag.h"
+ #include "tu_rmv.h"
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -95,6 +96,8 @@ tu_DestroyBuffer(VkDevice _device,
+    if (!buffer)
+       return;
+ 
++   tu_diag_unbind(buffer);
++
+    TU_RMV(buffer_destroy, device, buffer);
+ 
+ #ifdef HAVE_PERFETTO
+@@ -214,6 +217,12 @@ tu_BindBufferMemory2(VkDevice device,
+          tu_perfetto_log_bind_buffer(dev, buffer);
+ #endif
+          buffer->bo_size = mem->bo->size;
++
++         char desc[96];
++         snprintf(desc, sizeof(desc), "BUF use=%x",
++                  (unsigned) buffer->vk.usage);
++         tu_diag_bind(buffer, desc, buffer->vk.device_address,
++                      buffer->vk.size, mem->bo->iova, mem->bo->size);
+       } else {
+          buffer->bo = NULL;
+       }
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index d735338..87c0f22 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "tu_device.h"
++#include "tu_diag.h"
+ 
+ #ifdef MAJOR_IN_MKDEV
+ #include <sys/mkdev.h>
+@@ -3685,6 +3686,7 @@ _tu_destroy_memory(struct tu_device *device,
+                   struct tu_device_memory *mem)
+ {
+    if (mem->bo) {
++      tu_diag_free(mem->bo->iova, mem->bo->size);
+       vk_memory_budget_sub(device->physical_device->memory_budget, 0,
+                            mem->bo->size);
+       tu_bo_finish(device, mem->bo);
+diff --git a/src/freedreno/vulkan/tu_diag.cc b/src/freedreno/vulkan/tu_diag.cc
+new file mode 100644
+index 0000000..a301e03
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_diag.cc
+@@ -0,0 +1,107 @@
++/* SPDX-License-Identifier: MIT
++ * Copyright (c) 2026 ssch71
++ */
++#include "tu_diag.h"
++
++#include <inttypes.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <string.h>
++
++#ifdef __ANDROID__
++#include <android/log.h>
++#define DLOG(...) __android_log_print(ANDROID_LOG_WARN, "TUDIAG", __VA_ARGS__)
++#else
++#define DLOG(...) (fprintf(stderr, __VA_ARGS__), fputc('\n', stderr))
++#endif
++
++#define MAX_RES 16384
++
++struct diag_res {
++   const void *obj;
++   uint64_t iova, size;
++   char desc[96];
++};
++
++static struct diag_res res[MAX_RES];
++static unsigned res_count;
++static bool res_full;
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++
++static void
++remove_locked(unsigned i)
++{
++   res[i] = res[--res_count];
++}
++
++void
++tu_diag_bind(const void *obj, const char *desc, uint64_t iova, uint64_t size,
++             uint64_t bo_iova, uint64_t bo_size)
++{
++   pthread_mutex_lock(&lock);
++
++   for (unsigned i = 0; i < res_count; i++) {
++      if (res[i].obj == obj) {
++         remove_locked(i);
++         break;
++      }
++   }
++
++   if (iova + size > bo_iova + bo_size)
++      DLOG("OVERRUN %s iova=%" PRIx64 " size=%" PRIu64 " bo=%" PRIx64
++           "+%" PRIu64 " over=%" PRIu64, desc, iova, size, bo_iova, bo_size,
++           iova + size - bo_iova - bo_size);
++
++   for (unsigned i = 0; i < res_count; i++) {
++      if (iova < res[i].iova + res[i].size && res[i].iova < iova + size)
++         DLOG("OVERLAP new[%s %" PRIx64 "+%" PRIu64 "] old[%s %" PRIx64
++              "+%" PRIu64 "]", desc, iova, size, res[i].desc, res[i].iova,
++              res[i].size);
++   }
++
++   if (res_count < MAX_RES) {
++      struct diag_res *r = &res[res_count++];
++      r->obj = obj;
++      r->iova = iova;
++      r->size = size;
++      snprintf(r->desc, sizeof(r->desc), "%s", desc);
++   } else if (!res_full) {
++      res_full = true;
++      DLOG("TABLE FULL, later results are incomplete");
++   }
++
++   pthread_mutex_unlock(&lock);
++
++   if (!strncmp(desc, "IMG", 3))
++      DLOG("BIND %s iova=%" PRIx64 " size=%" PRIu64 " bo=%" PRIx64
++           "+%" PRIu64, desc, iova, size, bo_iova, bo_size);
++}
++
++void
++tu_diag_unbind(const void *obj)
++{
++   pthread_mutex_lock(&lock);
++   for (unsigned i = 0; i < res_count; i++) {
++      if (res[i].obj == obj) {
++         remove_locked(i);
++         break;
++      }
++   }
++   pthread_mutex_unlock(&lock);
++}
++
++void
++tu_diag_free(uint64_t bo_iova, uint64_t bo_size)
++{
++   pthread_mutex_lock(&lock);
++   for (unsigned i = 0; i < res_count;) {
++      if (res[i].iova >= bo_iova && res[i].iova < bo_iova + bo_size) {
++         DLOG("FREED-LIVE %s iova=%" PRIx64 " size=%" PRIu64, res[i].desc,
++              res[i].iova, res[i].size);
++         remove_locked(i);
++      } else {
++         i++;
++      }
++   }
++   pthread_mutex_unlock(&lock);
++}
+diff --git a/src/freedreno/vulkan/tu_diag.h b/src/freedreno/vulkan/tu_diag.h
+new file mode 100644
+index 0000000..0c0e328
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_diag.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: MIT
++ * Copyright (c) 2026 ssch71
++ * Diagnostic only: report live resources that share or exceed GPU memory.
++ * logcat tag: TUDIAG
++ */
++#ifndef TU_DIAG_H
++#define TU_DIAG_H
++
++#include <stdint.h>
++
++void tu_diag_bind(const void *obj, const char *desc, uint64_t iova,
++                  uint64_t size, uint64_t bo_iova, uint64_t bo_size);
++void tu_diag_unbind(const void *obj);
++void tu_diag_free(uint64_t bo_iova, uint64_t bo_size);
++
++#endif
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index ac092eb..ec3091c 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -27,6 +27,7 @@
+ #include "tu_cs.h"
+ #include "tu_descriptor_set.h"
+ #include "tu_device.h"
++#include "tu_diag.h"
+ #include "tu_formats.h"
+ #include "tu_lrz.h"
+ #include "tu_rmv.h"
+@@ -1115,6 +1116,8 @@ tu_DestroyImage(VkDevice _device,
+    if (!image)
+       return;
+ 
++   tu_diag_unbind(image);
++
+    TU_RMV(image_destroy, device, image);
+ 
+ #ifdef HAVE_PERFETTO
+@@ -1186,6 +1189,18 @@ tu_image_bind(struct tu_device *device,
+    tu_perfetto_log_bind_image(device, image);
+ #endif
+ 
++   if (mem->bo) {
++      char desc[96];
++      snprintf(desc, sizeof(desc), "IMG %ux%u %s tile=%u ubwc=%u pitch=%u use=%x%s",
++               image->vk.extent.width, image->vk.extent.height,
++               util_format_short_name(image->layout[0].format),
++               image->layout[0].tile_mode, image->layout[0].ubwc,
++               image->layout[0].pitch0, (unsigned) image->vk.usage,
++               mem->bo->shared_fd != -1 ? " EXT" : "");
++      tu_diag_bind(image, desc, image->iova, image->total_size,
++                   mem->bo->iova, mem->bo->size);
++   }
++
+    TU_RMV(image_bind, device, image);
+ 
+    vk_address_binding_report(&instance->vk, &image->vk.base, image->iova,
