@@ -51,6 +51,13 @@ jobs:
           grep -n "globalPriorityQuery" $FILES
           grep -qE "globalPriorityQuery[[:space:]]*=[[:space:]]*false" $FILES
 
+      - name: Patch - hide VK_EXT_host_image_copy
+        run: |
+          F=mesa/src/freedreno/vulkan/tu_device.cc
+          grep -n "EXT_host_image_copy" $F
+          sed -i -E 's/(\.EXT_host_image_copy[[:space:]]*=[[:space:]]*)[^,]+,/\1false,/' $F
+          grep -nE "EXT_host_image_copy[[:space:]]*=[[:space:]]*false" $F
+
       - name: Meson cross file (NDK)
         run: |
           NDK="$ANDROID_NDK_LATEST_HOME"
