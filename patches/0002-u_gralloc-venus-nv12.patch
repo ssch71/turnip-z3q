@@ -1,0 +1,193 @@
+diff --git a/src/util/u_gralloc/u_gralloc.c b/src/util/u_gralloc/u_gralloc.c
+index 960986f..254fa8b 100644
+--- a/src/util/u_gralloc/u_gralloc.c
++++ b/src/util/u_gralloc/u_gralloc.c
+@@ -136,6 +136,14 @@ u_gralloc_get_buffer_color_info(struct u_gralloc *gralloc,
+       .vertical_siting = __DRI_YUV_CHROMA_SITING_0_5,
+    };
+ 
++   /* The dataspace isn't available here, so go by the usual convention that HD
++    * video is BT.709.
++    */
++   if (is_hal_format_venus(hnd->hal_format) &&
++       (MAX2(hnd->width, hnd->height) >= 1280 ||
++        MIN2(hnd->width, hnd->height) >= 720))
++      out->yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC709;
++
+    return 0;
+ }
+ 
+diff --git a/src/util/u_gralloc/u_gralloc.h b/src/util/u_gralloc/u_gralloc.h
+index 2b93db1..073e581 100644
+--- a/src/util/u_gralloc/u_gralloc.h
++++ b/src/util/u_gralloc/u_gralloc.h
+@@ -29,6 +29,9 @@ struct u_gralloc_buffer_handle {
+    const native_handle_t *handle;
+    int hal_format;
+    int pixel_stride;
++   /* Optional, 0 if unknown. Needed for vendor YUV formats. */
++   uint32_t width;
++   uint32_t height;
+ };
+ 
+ struct u_gralloc_buffer_basic_info {
+diff --git a/src/util/u_gralloc/u_gralloc_fallback.c b/src/util/u_gralloc/u_gralloc_fallback.c
+index 44fb32d..ac9e2c3 100644
+--- a/src/util/u_gralloc/u_gralloc_fallback.c
++++ b/src/util/u_gralloc/u_gralloc_fallback.c
+@@ -109,6 +109,9 @@ fallback_gralloc_get_buffer_info(struct u_gralloc *gralloc,
+    if (hnd->handle->numFds == 0)
+       return -EINVAL;
+ 
++   if (is_hal_format_venus(hnd->hal_format))
++      return bufferinfo_from_venus(hnd, out);
++
+    if (is_hal_format_yuv(hnd->hal_format)) {
+       int ret = fallback_gralloc_get_yuv_info(gralloc, hnd, out);
+       /*
+diff --git a/src/util/u_gralloc/u_gralloc_internal.c b/src/util/u_gralloc/u_gralloc_internal.c
+index 26eff2e..7cbceb5 100644
+--- a/src/util/u_gralloc/u_gralloc_internal.c
++++ b/src/util/u_gralloc/u_gralloc_internal.c
+@@ -10,15 +10,25 @@
+ 
+ #include <hardware/gralloc.h>
+ #include <errno.h>
++#include <inttypes.h>
++#include <unistd.h>
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/log.h"
++#include "util/macros.h"
++#include "util/u_math.h"
+ 
+ /* Defined in AIDL PixelFormat and frameworks/native PixelFormat.h, but absent
+  * from legacy hardware/gralloc.h headers.
+  */
+ #define HAL_PIXEL_FORMAT_R_8 0x38
+ 
++/* Qualcomm video formats, from gralloc_priv.h. The memory layout is described
++ * by VENUS_* in the kernel's msm_media_info.h.
++ */
++#define HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS 0x7FA30C04
++#define HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS_UBWC 0x7FA30C06
++
+ enum chroma_order {
+    YCbCr,
+    YCrCb,
+@@ -207,3 +217,65 @@ bufferinfo_from_ycbcr(const struct android_ycbcr *ycbcr,
+ 
+    return 0;
+ }
++
++bool
++is_hal_format_venus(int native)
++{
++   return native == HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS ||
++          native == HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS_UBWC;
++}
++
++/* Compute the layout of buffers written by the Venus video decoder. With UBWC
++ * each plane is its metadata followed by its pixels, and like for the RGB
++ * formats the plane offset points to the metadata.
++ */
++int
++bufferinfo_from_venus(struct u_gralloc_buffer_handle *hnd,
++                      struct u_gralloc_buffer_basic_info *out)
++{
++   const uint32_t w = hnd->width, h = hnd->height;
++
++   if (!w || !h || hnd->handle->numFds < 1)
++      return -EINVAL;
++
++   const bool ubwc =
++      hnd->hal_format == HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS_UBWC;
++   const uint32_t stride = align(w, 128);
++   uint64_t uv_offset, size;
++
++   if (ubwc) {
++      const uint32_t y_meta = align(align(DIV_ROUND_UP(w, 32), 64) *
++                                    align(DIV_ROUND_UP(h, 8), 16), 4096);
++      const uint32_t y_size = align(stride * align(h, 32), 4096);
++      const uint32_t uv_meta =
++         align(align(DIV_ROUND_UP(DIV_ROUND_UP(w, 2), 16), 64) *
++               align(DIV_ROUND_UP(DIV_ROUND_UP(h, 2), 8), 16), 4096);
++      const uint32_t uv_size =
++         align(stride * align(DIV_ROUND_UP(h, 2), 32), 4096);
++
++      uv_offset = (uint64_t) y_meta + y_size;
++      size = uv_offset + uv_meta + uv_size;
++   } else {
++      uv_offset = (uint64_t) stride * align(h, 32);
++      size = uv_offset + (uint64_t) stride * DIV_ROUND_UP(h, 2);
++   }
++
++   const off_t alloc_size = lseek(hnd->handle->data[0], 0, SEEK_END);
++   if (alloc_size > 0 && (uint64_t) alloc_size < size) {
++      mesa_loge("unexpected Venus buffer size: %ux%u format 0x%x needs %" PRIu64
++                ", got %" PRId64, w, h, hnd->hal_format, size,
++                (int64_t) alloc_size);
++      return -EINVAL;
++   }
++
++   out->drm_fourcc = DRM_FORMAT_NV12;
++   out->modifier =
++      ubwc ? DRM_FORMAT_MOD_QCOM_COMPRESSED : DRM_FORMAT_MOD_LINEAR;
++   out->num_planes = 2;
++   out->fds[0] = out->fds[1] = hnd->handle->data[0];
++   out->offsets[0] = 0;
++   out->offsets[1] = uv_offset;
++   out->strides[0] = out->strides[1] = stride;
++
++   return 0;
++}
+diff --git a/src/util/u_gralloc/u_gralloc_internal.h b/src/util/u_gralloc/u_gralloc_internal.h
+index 8097560..bef7269 100644
+--- a/src/util/u_gralloc/u_gralloc_internal.h
++++ b/src/util/u_gralloc/u_gralloc_internal.h
+@@ -43,6 +43,9 @@ extern struct u_gralloc *u_gralloc_fallback_create(void);
+ struct android_ycbcr;
+ 
+ bool is_hal_format_yuv(int native);
++bool is_hal_format_venus(int native);
++int bufferinfo_from_venus(struct u_gralloc_buffer_handle *hnd,
++                          struct u_gralloc_buffer_basic_info *out);
+ int get_hal_format_bpp(int native);
+ int get_fourcc_from_hal_format(int native);
+ int bufferinfo_from_ycbcr(const struct android_ycbcr *ycbcr,
+diff --git a/src/util/u_gralloc/u_gralloc_qcom.c b/src/util/u_gralloc/u_gralloc_qcom.c
+index e8b82e5..af9d3d7 100644
+--- a/src/util/u_gralloc/u_gralloc_qcom.c
++++ b/src/util/u_gralloc/u_gralloc_qcom.c
+@@ -91,6 +91,9 @@ get_buffer_info(struct u_gralloc *gralloc,
+    int out_flag = 0;
+    int err;
+ 
++   if (is_hal_format_venus(hnd->hal_format))
++      return bufferinfo_from_venus(hnd, out);
++
+    err = gr->perform(gr->perform_handle, GRALLOC_MODULE_PERFORM_GET_UBWC_FLAG,
+                      hnd->handle, &out_flag);
+    /* This may fail since some earlier MSM  grallocs do not support this
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index 11b8564..8801764 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -682,6 +682,8 @@ vk_android_get_ahb_layout(
+       .handle = handle,
+       .pixel_stride = description.stride,
+       .hal_format = description.format,
++      .width = description.width,
++      .height = description.height,
+    };
+ 
+    return vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
+@@ -1099,6 +1101,8 @@ get_ahb_buffer_format_properties2(
+       .handle = AHardwareBuffer_getNativeHandle(buffer),
+       .pixel_stride = desc.stride,
+       .hal_format = desc.format,
++      .width = desc.width,
++      .height = desc.height,
+    };
+ 
+    struct u_gralloc_buffer_basic_info info;
