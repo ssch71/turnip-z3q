@@ -41,6 +41,16 @@ jobs:
             echo "applying $p"; git -C mesa apply --3way "$GITHUB_WORKSPACE/$p"
           done
 
+      - name: Patch - disable globalPriorityQuery (HWUI HIGH priority -> VK_ERROR_INITIALIZATION_FAILED)
+        run: |
+          FILES=$(grep -rl "globalPriorityQuery" mesa/src/freedreno/vulkan)
+          echo "files: $FILES"
+          grep -n "globalPriorityQuery" $FILES
+          sed -i -E 's/(globalPriorityQuery[[:space:]]*=[[:space:]]*)true/\1false/' $FILES
+          echo "--- after ---"
+          grep -n "globalPriorityQuery" $FILES
+          grep -qE "globalPriorityQuery[[:space:]]*=[[:space:]]*false" $FILES
+
       - name: Meson cross file (NDK)
         run: |
           NDK="$ANDROID_NDK_LATEST_HOME"
