@@ -86,6 +86,7 @@ jobs:
             -Dstrip=true \
             -Dplatforms=android \
             -Dplatform-sdk-version=${{ inputs.sdk }} \
+            -Dandroid-strict=false \
             -Dandroid-stub=true \
             -Dandroid-libbacktrace=disabled \
             -Dgallium-drivers= \
