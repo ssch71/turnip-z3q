@@ -1,0 +1,49 @@
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 129ef9b..9c90627 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -6165,10 +6165,12 @@ tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
+       uint32_t y2 = y1 + render_area->extent.height;
+       /* x2/y2 can be unaligned if equal to the size of the image, since it will
+        * write into padding space. The one exception is linear levels which don't
+-       * have the required y padding in the layout (except for the last level)
++       * have the required y padding in the layout (except for the last level),
++       * and imported images whose BO is too small to contain the padding.
+        */
+       bool need_y2_align =
+-         y2 != iview->view.height || iview->view.need_y2_align;
++         y2 != iview->view.height || iview->view.need_y2_align ||
++         iview->image->missing_padding;
+ 
+       if (x1 % phys_dev->info->gmem_align_w ||
+           (x2 % phys_dev->info->gmem_align_w && x2 != iview->view.width) ||
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index ac092eb..02461bf 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -1168,6 +1168,8 @@ tu_image_bind(struct tu_device *device,
+    image->mem = mem;
+    image->mem_offset = offset;
+    image->iova = mem->iova + offset;
++   image->missing_padding =
++      mem->bo && offset + image->total_size > mem->bo->size;
+ 
+    if (image->vk.usage & (VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT |
+                           VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT)) {
+diff --git a/src/freedreno/vulkan/tu_image.h b/src/freedreno/vulkan/tu_image.h
+index 942cdfc..d178a96 100644
+--- a/src/freedreno/vulkan/tu_image.h
++++ b/src/freedreno/vulkan/tu_image.h
+@@ -35,6 +35,12 @@ struct tu_image
+       struct tu_sparse_vma vma;
+    };
+ 
++   /* The BO ends before the padding that our layout expects. This happens with
++    * linear imported buffers (e.g. gralloc), whose allocator does not pad the
++    * height the way fdl does. Set when bound.
++    */
++   bool missing_padding;
++
+    /* For fragment density map */
+    void *map;
+ 
