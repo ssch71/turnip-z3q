@@ -1,0 +1,62 @@
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 02461bf..0fae0ea 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -434,6 +434,48 @@ ubwc_possible(struct tu_device *device,
+    return true;
+ }
+ 
++/* TU_NOUBWC (debug.mesa.tu.noubwc on Android) disables UBWC for some kinds of
++ * images only. Every image belongs to exactly one kind.
++ */
++enum tu_noubwc_kind {
++   TU_NOUBWC_DS = 1 << 0,
++   TU_NOUBWC_STORAGE = 1 << 1,
++   TU_NOUBWC_COLOR = 1 << 2,
++   TU_NOUBWC_TEX = 1 << 3,
++};
++
++static const struct debug_named_value tu_noubwc_options[] = {
++   { "ds", TU_NOUBWC_DS, "depth/stencil images" },
++   { "storage", TU_NOUBWC_STORAGE, "storage images" },
++   { "color", TU_NOUBWC_COLOR, "color attachments" },
++   { "tex", TU_NOUBWC_TEX, "all other images" },
++   DEBUG_NAMED_VALUE_END
++};
++
++static uint64_t
++tu_noubwc_flags()
++{
++   uint64_t flags = debug_get_flags_option("TU_NOUBWC", tu_noubwc_options, 0);
++   if (flags)
++      mesa_logi("TU_NOUBWC=0x%" PRIx64, flags);
++   return flags;
++}
++
++static bool
++tu_noubwc_selected(const struct tu_image *image)
++{
++   static const uint64_t flags = tu_noubwc_flags();
++   VkImageUsageFlags usage = image->vk.usage | image->vk.stencil_usage;
++
++   if (vk_format_is_depth_or_stencil(image->vk.format))
++      return flags & TU_NOUBWC_DS;
++   if (usage & VK_IMAGE_USAGE_STORAGE_BIT)
++      return flags & TU_NOUBWC_STORAGE;
++   if (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
++      return flags & TU_NOUBWC_COLOR;
++   return flags & TU_NOUBWC_TEX;
++}
++
+ /* R8G8 have a different block width/height and height alignment from other
+  * formats that would normally be compatible (like R16), and so if we are
+  * trying to, for example, sample R16 as R8G8 we need to demote to linear.
+@@ -720,7 +762,7 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+       ubwc_enabled = false;
+    }
+ 
+-   if (TU_DEBUG(NOUBWC)) {
++   if (TU_DEBUG(NOUBWC) || tu_noubwc_selected(image)) {
+       ubwc_enabled = false;
+    }
+ 
