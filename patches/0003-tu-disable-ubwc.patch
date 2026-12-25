@@ -1,19 +1,24 @@
 diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
-index 02461bf..0fae0ea 100644
+index 02461bf..fb96137 100644
 --- a/src/freedreno/vulkan/tu_image.cc
 +++ b/src/freedreno/vulkan/tu_image.cc
-@@ -434,6 +434,48 @@ ubwc_possible(struct tu_device *device,
+@@ -434,6 +434,53 @@ ubwc_possible(struct tu_device *device,
     return true;
  }
  
 +/* TU_NOUBWC (debug.mesa.tu.noubwc on Android) disables UBWC for some kinds of
 + * images only. Every image belongs to exactly one kind.
++ *
++ * On z3q (a650) with kgsl any kind of UBWC image can make a CPU core stop
++ * responding in games, so all of them are off unless the option is set.
++ * TU_NOUBWC=none turns UBWC back on.
 + */
 +enum tu_noubwc_kind {
 +   TU_NOUBWC_DS = 1 << 0,
 +   TU_NOUBWC_STORAGE = 1 << 1,
 +   TU_NOUBWC_COLOR = 1 << 2,
 +   TU_NOUBWC_TEX = 1 << 3,
++   TU_NOUBWC_ALL = 0xf,
 +};
 +
 +static const struct debug_named_value tu_noubwc_options[] = {
@@ -27,9 +32,9 @@ index 02461bf..0fae0ea 100644
 +static uint64_t
 +tu_noubwc_flags()
 +{
-+   uint64_t flags = debug_get_flags_option("TU_NOUBWC", tu_noubwc_options, 0);
-+   if (flags)
-+      mesa_logi("TU_NOUBWC=0x%" PRIx64, flags);
++   uint64_t flags = debug_get_flags_option("TU_NOUBWC", tu_noubwc_options,
++                                           TU_NOUBWC_ALL);
++   mesa_logi("TU_NOUBWC=0x%" PRIx64, flags);
 +   return flags;
 +}
 +
@@ -51,7 +56,7 @@ index 02461bf..0fae0ea 100644
  /* R8G8 have a different block width/height and height alignment from other
   * formats that would normally be compatible (like R16), and so if we are
   * trying to, for example, sample R16 as R8G8 we need to demote to linear.
-@@ -720,7 +762,7 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+@@ -720,7 +767,7 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
        ubwc_enabled = false;
     }
  
