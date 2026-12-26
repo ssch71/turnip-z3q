@@ -84,11 +84,16 @@ jobs:
           cpp_link_args = ['-static-libstdc++']
           EOF
           cat android-aarch64.txt
+          # 32비트(armv7)용은 같은 설정에서 타깃만 바꿈
+          sed -e 's/aarch64-linux-android/armv7a-linux-androideabi/g' \
+              -e "s/cpu_family = 'aarch64'/cpu_family = 'arm'/" \
+              -e "s/cpu = 'armv8'/cpu = 'armv7'/" android-aarch64.txt > android-armv7.txt
+          cat android-armv7.txt
 
       - name: Configure
         working-directory: mesa
         run: |
-          meson setup build --cross-file ../android-aarch64.txt \
+          setup() { meson setup "$1" --cross-file "../$2" \
             -Dbuildtype=release \
             -Dstrip=true \
             -Dplatforms=android \
@@ -101,11 +106,16 @@ jobs:
             -Dfreedreno-kmds=kgsl \
             -Dvulkan-beta=true \
             -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dopengl=false \
-            -Dllvm=disabled -Dshared-llvm=disabled -Dzstd=disabled
+            -Dllvm=disabled -Dshared-llvm=disabled -Dzstd=disabled; }
+          setup build android-aarch64.txt
+          setup build32 android-armv7.txt
 
       - name: Build
         working-directory: mesa
-        run: ninja -C build src/freedreno/vulkan/libvulkan_freedreno.so
+        run: |
+          ninja -C build src/freedreno/vulkan/libvulkan_freedreno.so
+          ninja -C build32 src/freedreno/vulkan/libvulkan_freedreno.so
+          file build*/src/freedreno/vulkan/libvulkan_freedreno.so
 
       - name: Package (adrenotools zip + Magisk module)
         run: |
@@ -135,6 +145,11 @@ jobs:
           mkdir -p mm/system/vendor/lib64/hw
           cp "$SO" mm/system/vendor/lib64/hw/vulkan.adreno.so
           patchelf --set-soname vulkan.adreno.so mm/system/vendor/lib64/hw/vulkan.adreno.so
+          mkdir -p mm/system/vendor/lib/hw
+          cp mesa/build32/src/freedreno/vulkan/libvulkan_freedreno.so mm/system/vendor/lib/hw/vulkan.adreno.so
+          patchelf --set-soname vulkan.adreno.so mm/system/vendor/lib/hw/vulkan.adreno.so
+          sed -i 's#lib64/hw/\*#lib*/hw/*#' mm/customize.sh  # 32비트 파일도 권한/컨텍스트 설정
+          grep -q 'lib\*/hw/' mm/customize.sh
           sed -i "s/@VER@/${MESA_VER}-${MESA_SHA}/" mm/module.prop
           (cd mm && zip -r9 "../out/${TAG}-magisk.zip" .)
           echo "TAG=$TAG" >> $GITHUB_ENV
