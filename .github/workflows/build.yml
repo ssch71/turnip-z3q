@@ -1,4 +1,4 @@
-name: Build Turnip (Adreno 650 / z3q)
+name: Build Turnip (Adreno 650 / z3q, gts7l)
 
 on:
   workflow_dispatch:
@@ -128,7 +128,7 @@ jobs:
           cat > at/meta.json <<EOF
           {
             "schemaVersion": 1,
-            "name": "Turnip ${MESA_VER} (${MESA_SHA}) z3q",
+            "name": "Turnip ${MESA_VER} (${MESA_SHA}) A650",
             "description": "Mesa Turnip for Adreno 650 — built by ssch71",
             "author": "ssch71",
             "packageVersion": "1",
@@ -148,8 +148,6 @@ jobs:
           mkdir -p mm/system/vendor/lib/hw
           cp mesa/build32/src/freedreno/vulkan/libvulkan_freedreno.so mm/system/vendor/lib/hw/vulkan.adreno.so
           patchelf --set-soname vulkan.adreno.so mm/system/vendor/lib/hw/vulkan.adreno.so
-          sed -i 's#lib64/hw/\*#lib*/hw/*#' mm/customize.sh  # 32비트 파일도 권한/컨텍스트 설정
-          grep -q 'lib\*/hw/' mm/customize.sh
           sed -i "s/@VER@/${MESA_VER}-${MESA_SHA}/" mm/module.prop
           (cd mm && zip -r9 "../out/${TAG}-magisk.zip" .)
           echo "TAG=$TAG" >> $GITHUB_ENV
